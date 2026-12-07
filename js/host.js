@@ -5,6 +5,8 @@
 // チーム端末の名乗り（hello）と遺言（bye）から、どのチームがつながっているかを数える。
 // 設定フェーズでは、チームごとの設定（カード・設定シート・絵）を記録し、
 // チームごとの宛先（mine・art）に保持つきで送り返す。名乗りの「持っているもの」が古ければ送り直す。
+// 接近・接触フェーズでは、時間を進め、決まった通信をステップの終わりに相手の受信箱（inbox/{n}）へ配る。
+// 画面は js/hostplay.js。
 
 import { resolveBrokers } from '../../FCSEEE/shared/brokers.js';
 import { RoomLink, loadMqtt } from '../../FCSEEE/shared/link.js';
@@ -23,12 +25,16 @@ import { el, $, fmtTime, fmtDate, serverMeter, spacedCode } from '../../FCSEEE/s
 import {
   startSetting, undoSetting, endSetting, reopenSetting, hasProgress, unfinished, approveReroll, denyReroll,
   reviewOk, reviewRedo, recordPick, recordReroll, recordSheet, recordArt, recordSubmit, recordWithdraw,
-  privateState, missingFor, progress, stage12Complete, fieldsFor, sheetValue, settingLabel,
+  missingFor, progress, stage12Complete, fieldsFor, sheetValue, settingLabel,
   PHASE_LABELS, REVIEW_LABELS, STAGES, DEFAULT_SETTING, REVIEW_NOTE_MAX,
 } from '../../FCSEEE/shared/setting.js';
 import { SCENARIOS, ATTRIBUTE_MODES } from '../../FCSEEE/shared/deal.js';
 import { isValidDrawing } from '../../FCSEEE/shared/drawing.js';
 import { cardEl, cardName, artThumb } from '../../FCSEEE/shared/cardview.js';
+import {
+  publicPlay, minePayload, inboxPayload, missingInbox, recordSend, recordNote, recordChoice, timeUp, advance, STATE_TICK_MS,
+} from '../../FCSEEE/shared/approach.js';
+import { hostPlayInit, renderPlayControls, renderClock, playLine, playDetail } from './hostplay.js';
 
 window.__fcseeeHost = true;
 
@@ -55,6 +61,8 @@ const app = {
   art: {}, // チームの絵 slot → { ship: { rev, data }, alien: { rev, data } }（記録とは別に保存する）
   slotTimers: new Map(), // チームごとの宛先へ送る予定
   detailSlot: null, // くわしく見ているチーム
+  sendArt: new Map(), // 通信につけた絵 'slot:step' → data（この端末に保存したものを読んだ分）
+  lastStateAt: 0, // 最後に進行状態を送った時刻（時間が動いている間は5秒ごとに送る）
 };
 
 function errText(err) {
@@ -101,15 +109,58 @@ function saveArt(slot, kind, rev, data) {
 
 function removeArt(code) {
   for (const k of store.keys()) if (k.startsWith(`art:${code}:`)) store.remove(k);
+  removeSendArt(code);
 }
 
-// チームごとの宛先（mine と絵）の保持データを消す。
+// 通信につけた絵（ステップごと）。
+function sendArtKey(code, slot, step) {
+  return `sendart:${code}:${slot}:${step}`;
+}
+
+function saveSendArt(slot, step, data) {
+  app.sendArt.set(`${slot}:${step}`, data);
+  store.set(sendArtKey(app.room.code, slot, step), data);
+}
+
+function sendArtOf(slot, step) {
+  if (!app.room) return null;
+  const k = `${slot}:${step}`;
+  if (!app.sendArt.has(k)) {
+    const d = store.get(sendArtKey(app.room.code, slot, step));
+    app.sendArt.set(k, isValidDrawing(d) ? d : null);
+  }
+  return app.sendArt.get(k);
+}
+
+function removeSendArt(code) {
+  for (const k of store.keys()) if (k.startsWith(`sendart:${code}:`)) store.remove(k);
+  app.sendArt = new Map();
+}
+
+// 受信箱の絵：設定の絵（相手の宇宙船・姿）か、通信につけた絵
+function inboxArt(ref) {
+  if (ref.send) return sendArtOf(ref.send, ref.step);
+  const a = app.art[ref.setting] && app.art[ref.setting][ref.kind];
+  const s = app.room.teams[ref.setting] && app.room.teams[ref.setting].setup;
+  return a && s && a.rev === s.art[ref.kind].rev ? a.data : null;
+}
+
+// 受信箱の保持データを消す。list … [{ slot, count }]
+function clearInboxes(link, list) {
+  for (const { slot, count } of list) {
+    const p = parseSlot(slot);
+    for (let n = 1; n <= count; n += 1) link.clearRetained(link.t.inbox(p.g, p.t, n));
+  }
+}
+
+// チームごとの宛先（mine・絵・受信箱）の保持データを消す。
 function clearSlotRetained(link, room) {
   for (const [slot, team] of Object.entries(room.teams)) {
     if (!team.setup) continue;
     const p = parseSlot(slot);
     link.clearRetained(link.t.mine(p.g, p.t));
     for (const kind of ART_KINDS) link.clearRetained(link.t.art(p.g, p.t, kind));
+    if (team.play) clearInboxes(link, [{ slot, count: team.play.inbox.length }]);
   }
 }
 
@@ -165,8 +216,47 @@ function startRoom(link, room) {
   onStatus({ detail: link.statuses() }); // すでにつながっている分
   app.timers.push(setInterval(sweep, 5000));
   app.timers.push(setInterval(() => publishState(), STATE_INTERVAL_MS));
+  app.timers.push(setInterval(() => playTick(), 1000));
   if (!app.awake) app.awake = keepAwake();
   showScreen('screen-room');
+  resumePlay();
+  renderRoom();
+}
+
+// ホストが閉じていた間に時間切れになっていたら、そのステップを届けて、次のステップは止めたまま始める。
+function resumePlay() {
+  const room = app.room;
+  if (room.phase === 'approach' && timeUp(room)) {
+    const items = advance(room, Date.now(), { running: false });
+    if (items) afterPlayChange({ items });
+  }
+}
+
+// 1秒ごと：時間切れなら届けて次へ。時間が動いている間は、5秒ごとに進行状態（残り時間）を送る。
+function playTick() {
+  const room = app.room;
+  if (!room || !room.play || !room.play.timer) return;
+  if (room.phase === 'approach' && timeUp(room)) {
+    const items = advance(room);
+    if (items) afterPlayChange({ items });
+    return;
+  }
+  if (room.play.timer.running && Date.now() - app.lastStateAt >= STATE_TICK_MS) schedulePublish(0);
+  renderClock();
+}
+
+// 接近・接触フェーズの記録が変わったあと：保存して、受信箱・mine・進行状態を送り、画面を書き直す。
+//   items … 新しく受信箱に入ったもの [{ slot, n }]　cleared … 消した受信箱 [{ slot, count }]
+function afterPlayChange({ items = [], cleared = null } = {}) {
+  save();
+  if (cleared) {
+    clearSlotTimers();
+    if (app.link && app.link.onlineCount > 0) clearInboxes(app.link, cleared);
+    removeSendArt(app.room.code);
+  }
+  for (const { slot, n } of items) scheduleSlot(slot, `inbox:${n}`, 40);
+  scheduleAllMine(60); // 進行状態とほぼ同時に（チーム端末の「受け取っています」を短くする）
+  schedulePublish(50);
   renderRoom();
 }
 
@@ -232,6 +322,10 @@ function onEnvelope(e) {
         const need = missingFor(room, info.slot, b.have);
         if (need.mine) scheduleSlot(info.slot, 'mine', 300);
         for (const kind of need.art) scheduleSlot(info.slot, kind, 600);
+        if (team.play) {
+          const have = b.have && typeof b.have === 'object' ? b.have.inbox : 0;
+          for (const n of missingInbox(room, info.slot, have)) scheduleSlot(info.slot, `inbox:${n}`, 500);
+        }
       }
       sweep();
       if (assigned) renderRoom();
@@ -280,6 +374,20 @@ function onEnvelope(e) {
       }
       break;
     }
+    // 接近・接触フェーズ（やり直す前の接近フェーズのものは受け取らない）
+    case 'send': {
+      if (!room.play || b.playId !== room.play.id) { result = room.play ? 'stale' : 'invalid'; break; }
+      const r = recordSend(room, slot, b.device, b);
+      result = r.result;
+      if (result === 'changed' && r.art) saveSendArt(slot, room.play.step, r.art);
+      break;
+    }
+    case 'note':
+      result = room.play && b.playId === room.play.id ? recordNote(room, slot, b.device, b) : 'stale';
+      break;
+    case 'choice':
+      result = room.play && b.playId === room.play.id ? recordChoice(room, slot, b.device, b) : 'stale';
+      break;
     default:
   }
   if (result === 'changed') {
@@ -315,7 +423,8 @@ async function publishState() {
   const link = app.link;
   if (!link || !app.room || app.closing || link.onlineCount === 0) return;
   const summary = app.summary || summarize(app.room, app.presence.online());
-  const body = { ...publicState(app.room, summary), host: app.inst };
+  const body = { ...publicState(app.room, summary), play: publicPlay(app.room), host: app.inst };
+  app.lastStateAt = Date.now();
   try {
     const { bytes } = await link.pack(link.t.state, 'state', body);
     if (app.closing || app.link !== link) return; // 暗号化している間に閉じられた
@@ -331,13 +440,14 @@ async function sendRollcall() {
   } catch { /* 次の機会に */ }
 }
 
-// チームごとの宛先へ送る予定を立てる。what … 'mine' | 'ship' | 'alien'
+// チームごとの宛先へ送る予定を立てる。what … 'mine' | 'ship' | 'alien' | 'inbox:{n}'
 function scheduleSlot(slot, what, delay = 300) {
   const key = `${slot}:${what}`;
   if (app.slotTimers.has(key)) return; // すでに予定がある（その時点の最新を送る）
   app.slotTimers.set(key, setTimeout(() => {
     app.slotTimers.delete(key);
     if (what === 'mine') publishMine(slot);
+    else if (what.startsWith('inbox:')) publishInbox(slot, Number(what.slice(6)));
     else publishArt(slot, what);
   }, delay));
 }
@@ -363,7 +473,7 @@ async function publishRetained(topic, type, body) {
 
 function publishMine(slot) {
   if (!app.room || !app.link) return;
-  const body = privateState(app.room, slot);
+  const body = minePayload(app.room, slot);
   const p = parseSlot(slot);
   if (body && p) publishRetained(app.link.t.mine(p.g, p.t), 'mine', body);
 }
@@ -375,6 +485,13 @@ function publishArt(slot, kind) {
   const p = parseSlot(slot);
   if (!team || !team.setup || !a || !p || a.rev !== team.setup.art[kind].rev) return;
   publishRetained(app.link.t.art(p.g, p.t, kind), 'art', { kind, slot, dealId: app.room.dealId, rev: a.rev, data: a.data });
+}
+
+function publishInbox(slot, n) {
+  if (!app.room || !app.link) return;
+  const body = inboxPayload(app.room, slot, n, inboxArt);
+  const p = parseSlot(slot);
+  if (body && p) publishRetained(app.link.t.inbox(p.g, p.t, n), 'inbox', body);
 }
 
 // ---- 操作 -----------------------------------------------------------------
@@ -497,7 +614,9 @@ function slotView(slot) {
   return el('div', { class: 'slot', 'data-slot': slot },
     el('div', { class: 'line' }, name, conn),
     el('div', { class: 'line' }, greet, viewers, actions),
-    team.setup ? settingLine(slot, team.setup) : null);
+    team.setup && !team.play ? settingLine(slot, team.setup) : null,
+    team.play ? playLine(slot) : null,
+    team.play ? el('div', { class: 'line' }, el('button', { type: 'button', onclick: () => openDetail(slot) }, '見る')) : null);
 }
 
 // 設定フェーズの進み具合
@@ -576,13 +695,17 @@ function renderPhase() {
   $('setting-controls').hidden = room.phase !== 'setting';
   $('ready-controls').hidden = room.phase !== 'ready';
   $('home-row').hidden = $('scenario').value !== 'visit';
-  if (room.phase === 'lobby') return;
+  if (room.phase === 'lobby') {
+    renderPlayControls();
+    return;
+  }
   const setups = Object.values(room.teams).map((t) => t.setup).filter(Boolean);
   const picked = setups.filter((s) => s.deal.attributes.length > 0).length;
   const waiting = setups.filter((s) => s.review.status === 'waiting').length;
   const ok = setups.filter((s) => s.review.status === 'ok').length;
   $('setting-counts').textContent = `属性を選んだ ${picked}/${setups.length} ・ 確認待ち ${waiting} ・ 確認ずみ ${ok}/${setups.length}`;
   $('undo-setting').hidden = room.phase !== 'setting' || hasProgress(room);
+  renderPlayControls();
 }
 
 function afterSettingChange({ all = false, slot = null } = {}) {
@@ -734,7 +857,7 @@ function renderDetail(slot) {
     }
     return box;
   };
-  body.replaceChildren(cards, attrNote, reviewBox, stageBox(1), stageBox(2), stageBox(3));
+  body.replaceChildren(playDetail(slot) || '', cards, attrNote, reviewBox, stageBox(1), stageBox(2), stageBox(3));
 }
 
 function showSetup() {
@@ -813,6 +936,7 @@ async function boot() {
   $('undo-setting').addEventListener('click', () => { undoSettingPhase(); });
   $('reopen-setting').addEventListener('click', () => reopenSettingPhase());
   $('detail-close').addEventListener('click', () => { app.detailSlot = null; $('detail').close(); });
+  hostPlayInit({ app, afterPlayChange, sendArtOf });
   $('detail').addEventListener('close', () => { app.detailSlot = null; });
   onVisible(() => {
     if (!app.link) return;

@@ -30,6 +30,16 @@
     #redo-note { font: inherit; flex: 1 1 280px; padding: 8px 10px; border: 2px solid var(--line); border-radius: 8px; }
     .sheet-text { white-space: pre-wrap; margin: 2px 0 0; }
     .review-panel[data-status="waiting"] { border: 2px solid var(--warn); }
+    .sub-panel { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 4px; }
+    .nums label { display: inline-flex; gap: 6px; align-items: center; }
+    .nums input[type=number] { width: 5em; font: inherit; padding: 4px 6px; border: 2px solid var(--line); border-radius: 8px; }
+    .sends { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+    .send-row { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; background: var(--panel); }
+    .send-row input[type=text] { font: inherit; flex: 1 1 280px; padding: 6px 10px; border: 2px solid var(--line); border-radius: 8px; }
+    .meet-row label { min-width: 7em; font-weight: 700; }
+    .meet-row input { font: inherit; flex: 1 1 360px; padding: 6px 10px; border: 2px solid var(--line); border-radius: 8px; }
+    .bad-text { color: var(--bad); font-weight: 700; }
+    .play-line .tag { font-weight: 400; }
   </style>
   <script type="module" src="js/host.js"></script>
 </head>
@@ -111,10 +121,102 @@
         </p>
       </div>
       <div id="ready-controls" hidden>
-        <p>設定フェーズが終わりました。段階1と2は確定しています。チームは段階3（ネタばれ）を書き足せます。</p>
-        <p class="muted">次の「接近フェーズ」は、次の段階で作ります。</p>
+        <p>設定フェーズが終わりました。段階1と2は確定しています。チームは段階3（ネタばれ）を、接近フェーズを始めるまで書き足せます。</p>
         <p class="row"><button type="button" id="reopen-setting" class="secondary">設定フェーズにもどす</button></p>
       </div>
+
+      <form id="approach-form" class="sub-panel" hidden>
+        <h3>接近フェーズの準備</h3>
+        <p class="row nums">
+          <label>発見のしかた <select id="pattern"></select></label>
+          <label><span id="first-label"></span>
+            <select id="first"><option value="A">チームA</option><option value="B">チームB</option></select></label>
+        </p>
+        <p class="row nums"><label>時間 <select id="time-preset"></select></label></p>
+        <p class="row nums">
+          <label>ターン数 <input type="number" id="turns" min="2" max="8"></label>
+          <span id="long-row" class="row nums">
+            <label>遠距離のターン数 <input type="number" id="long-turns" min="0" max="4"></label>
+            <label>遠距離（分） <input type="number" id="long-min" min="1" max="30"></label>
+          </span>
+          <label>近距離（分） <input type="number" id="short-min" min="1" max="20"></label>
+          <span id="notice-row" class="row nums">
+            <label>発信がなくても気づくターン <input type="number" id="notice-turn" min="2" max="8"></label>
+          </span>
+        </p>
+        <p class="row nums">
+          <label>通信のルール
+            <select id="rule">
+              <option value="A">制限A（数字・ひらがな・カタカナ）</option>
+              <option value="B">制限B（数字・記号・指定の漢字150字）</option>
+            </select></label>
+          <span id="chars-row" class="row nums"><label>1回の文字数 <input type="number" id="max-chars" min="5" max="100"></label></span>
+        </p>
+        <p class="muted" id="rule-text"></p>
+        <p class="row nums">
+          <label>接触フェーズ（分） <input type="number" id="contact-min" min="5" max="120"></label>
+          <label>話す前の協議の目安（分） <input type="number" id="talk-min" min="1" max="10"></label>
+        </p>
+        <p class="counts" id="approach-total"></p>
+        <p class="row"><button type="submit" id="start-approach">接近フェーズを始める</button></p>
+        <p><small>始めると、すぐに第1ターンの時間が動きます。Web会議のアドレスは、下の「Web会議」で先に入れておけます。</small></p>
+      </form>
+
+      <div id="approach-controls" hidden>
+        <p class="muted" id="play-settings"></p>
+        <div id="turn-controls">
+          <p class="counts" id="play-step" role="status"></p>
+          <p class="clock" id="play-clock"></p>
+          <p class="row">
+            <button type="button" id="next-step">次へ</button>
+            <button type="button" id="pause-timer" class="secondary">時間を止める</button>
+            <button type="button" id="extend-timer" class="secondary">＋1分</button>
+          </p>
+          <p><small>時間になると、決めた通信が相手に届き、次のステップが始まります。決めていないチームは「何も送らない」になり、相手には「反応はなかった」と届きます。</small></p>
+        </div>
+        <div id="decide-controls" hidden>
+          <p class="counts">最終ターンが終わりました。各チームが「接触する／しない」を選んでいます。</p>
+          <ul id="choices" class="requests"></ul>
+          <p class="row"><button type="button" id="start-contact">接触フェーズを始める</button></p>
+        </div>
+        <p class="row"><button type="button" id="undo-approach" class="secondary">接近フェーズをやり直す</button></p>
+      </div>
+
+      <div id="contact-controls" hidden>
+        <div id="contact-running">
+          <p class="clock" id="contact-clock"></p>
+          <p class="row">
+            <button type="button" id="end-contact">接触フェーズを終える</button>
+            <button type="button" id="contact-pause" class="secondary">時間を止める</button>
+            <button type="button" id="contact-extend" class="secondary">＋1分</button>
+          </p>
+        </div>
+        <div id="contact-ended" hidden>
+          <p>接触フェーズが終わりました。「ネタばれ」は次の段階で作ります。</p>
+        </div>
+        <ul id="contact-groups" class="requests"></ul>
+        <p class="row"><button type="button" id="undo-contact" class="secondary">接近フェーズをやり直す</button></p>
+      </div>
+    </div>
+
+    <div id="sends-box" class="panel" hidden>
+      <h2 style="margin-top:0">いまのステップで決めた通信</h2>
+      <p><small>ルールに合っていないとき（ことばで直接説明している、など）は「書き直してもらう」を押すと、そのチームに戻ります。時間までに決め直さなかったら「何も送らない」になります。</small></p>
+      <ul id="sends" class="sends"></ul>
+    </div>
+
+    <div id="meetings-box" class="panel" hidden>
+      <form id="meetings-form">
+        <h2 style="margin-top:0">Web会議（接触フェーズ）</h2>
+        <p><small>Google Meet や Zoom の会議を用意して、アドレス（https:// で始まるもの）を入れます。接触フェーズが始まると、接触したグループの2チームにだけ「会議に参加する」ボタンが出ます。カメラはオフ、話すのは連絡員だけで交互に、録画はしない、で行います。</small></p>
+        <p><label><input type="checkbox" id="meet-same"> 全グループで同じアドレスを使う（ブレイクアウトルームを使うときなど）</label></p>
+        <div id="meetings-list"></div>
+        <p class="row">
+          <button type="submit" id="meetings-save">保存する</button>
+          <span id="meetings-saved" role="status"></span>
+          <span id="meetings-error" class="bad-text" role="alert"></span>
+        </p>
+      </form>
     </div>
 
     <div id="rerolls-box" class="panel" hidden>
