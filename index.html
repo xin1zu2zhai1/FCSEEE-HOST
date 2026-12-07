@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FCSEEE ホスト</title>
+  <!-- 見た目と仕組みの共通部分は、参加者用サイト（FCSEEE）から読み込む -->
+  <link rel="stylesheet" href="../FCSEEE/css/base.css">
+</head>
+<body>
+<main>
+  <h1>FCSEEE ホスト<br><small>ファーストコンタクト・シミュレーションの進行画面</small></h1>
+
+  <div class="panel">
+    <p><strong>ホスト画面は準備中です。</strong></p>
+    <p>共通部分の読み込み：<span id="shared-status" class="tag wait">確かめています…</span></p>
+    <p>授業の前に、教室の端末で接続テストをしてください。</p>
+    <p><a class="button" href="../FCSEEE/check.html">接続テストをする</a></p>
+  </div>
+
+  <footer>FCSEEE ホスト <span id="ver"></span></footer>
+</main>
+<script type="module">
+  const status = document.getElementById('shared-status');
+  try {
+    const { PROTOCOL_VERSION } = await import('../FCSEEE/shared/version.js');
+    status.className = 'tag ok';
+    status.textContent = 'OK';
+    document.getElementById('ver').textContent = `通信の版 ${PROTOCOL_VERSION}`;
+  } catch (err) {
+    status.className = 'tag bad';
+    status.textContent = '読み込めません（FCSEEE のサイトが公開されているか確かめてください）';
+    console.error(err);
+  }
+</script>
+</body>
+</html>
