@@ -13,6 +13,23 @@
     .room-head > .qr { flex: 0 0 auto; }
     .counts { font-size: 1.1rem; font-weight: 700; }
     .requests li { margin: 6px 0; }
+    .setting-line .tag { font-weight: 400; }
+    .setting-line .tag[data-review] { font-weight: 700; }
+    dialog.detail {
+      width: min(960px, 100vw);
+      max-width: 100vw;
+      max-height: 92vh;
+      border: 0;
+      border-radius: var(--radius);
+      padding: 16px;
+      background: var(--bg);
+    }
+    dialog.detail::backdrop { background: rgba(10, 16, 30, 0.6); }
+    .detail-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; position: sticky; top: -16px; background: var(--bg); padding: 4px 0; }
+    .detail-head h2 { margin: 0; }
+    #redo-note { font: inherit; flex: 1 1 280px; padding: 8px 10px; border: 2px solid var(--line); border-radius: 8px; }
+    .sheet-text { white-space: pre-wrap; margin: 2px 0 0; }
+    .review-panel[data-status="waiting"] { border: 2px solid var(--warn); }
   </style>
   <script type="module" src="js/host.js"></script>
 </head>
@@ -70,6 +87,41 @@
       <div class="qr" id="qr"></div>
     </div>
 
+    <div id="phase-box" class="panel">
+      <h2 style="margin-top:0">進行：<span id="phase-name"></span></h2>
+      <p id="phase-setting-label" class="muted"></p>
+      <form id="setting-form" hidden>
+        <p><label>遭遇状況 <select id="scenario"></select></label></p>
+        <p id="home-row" hidden>
+          <label>母星で迎えるチーム
+            <select id="home"><option value="A">チームA</option><option value="B">チームB</option></select>
+          </label>
+          <small class="muted">（迎える側には宇宙船カードを配らず、母星の様子を書いてもらいます）</small>
+        </p>
+        <p><label>属性カードの配り方 <select id="mode"></select></label></p>
+        <p class="row"><button type="submit" id="start-setting">カードを配って、設定フェーズを始める</button></p>
+        <p><small>チームがそろってから始めてください。あとから参加したチーム端末にも、そのチームのカードが届きます。</small></p>
+      </form>
+      <div id="setting-controls" hidden>
+        <p id="setting-counts" class="counts" role="status"></p>
+        <p><small>「確認待ち！」のチームは「見る」を押して、段階1と2（相手に見せる絵と説明）を確かめてください。</small></p>
+        <p class="row">
+          <button type="button" id="end-setting">設定フェーズを終える</button>
+          <button type="button" id="undo-setting" class="secondary">配り直す（参加と練習にもどす）</button>
+        </p>
+      </div>
+      <div id="ready-controls" hidden>
+        <p>設定フェーズが終わりました。段階1と2は確定しています。チームは段階3（ネタばれ）を書き足せます。</p>
+        <p class="muted">次の「接近フェーズ」は、次の段階で作ります。</p>
+        <p class="row"><button type="button" id="reopen-setting" class="secondary">設定フェーズにもどす</button></p>
+      </div>
+    </div>
+
+    <div id="rerolls-box" class="panel" hidden>
+      <h2 style="margin-top:0">カードの引き直しの申し出</h2>
+      <ul id="rerolls" class="requests"></ul>
+    </div>
+
     <div id="requests-box" class="panel" hidden>
       <h2 style="margin-top:0">交代の申し出</h2>
       <ul id="requests" class="requests"></ul>
@@ -84,6 +136,15 @@
       <a href="../FCSEEE/check.html">接続テスト</a>
     </p>
   </section>
+
+  <!-- チームの設定をくわしく見る -->
+  <dialog id="detail" class="detail" aria-labelledby="detail-title">
+    <div class="detail-head">
+      <h2 id="detail-title"></h2>
+      <button type="button" id="detail-close" class="secondary">閉じる</button>
+    </div>
+    <div id="detail-body"></div>
+  </dialog>
 
   <footer>FCSEEE ホスト <span id="ver"></span></footer>
 </main>

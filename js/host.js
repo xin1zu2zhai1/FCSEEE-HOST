@@ -1,12 +1,14 @@
-// ホスト（進行役）の画面：ルームを作る → チームの参加・練習のあいさつ・つながりを見る。
+// ホスト（進行役）の画面：ルームを作る → チームの参加・練習のあいさつ・つながりを見る → 設定フェーズ。
 //
 // ホストはルームの記録の正本を持つ（この端末に保存し、日をまたいでも続けられる）。
 // 変わるたびと1分ごとに、進行状態（state）を全員へ送る（保持つき）。
 // チーム端末の名乗り（hello）と遺言（bye）から、どのチームがつながっているかを数える。
+// 設定フェーズでは、チームごとの設定（カード・設定シート・絵）を記録し、
+// チームごとの宛先（mine・art）に保持つきで送り返す。名乗りの「持っているもの」が古ければ送り直す。
 
 import { resolveBrokers } from '../../FCSEEE/shared/brokers.js';
 import { RoomLink, loadMqtt } from '../../FCSEEE/shared/link.js';
-import { newId, generateCode, slotOfOutTopic } from '../../FCSEEE/shared/protocol.js';
+import { newId, generateCode, slotOfOutTopic, parseSlot, ART_KINDS } from '../../FCSEEE/shared/protocol.js';
 import { Presence } from '../../FCSEEE/shared/presence.js';
 import { createStore } from '../../FCSEEE/shared/storage.js';
 import { keepAwake, onVisible } from '../../FCSEEE/shared/device.js';
@@ -18,6 +20,15 @@ import {
 } from '../../FCSEEE/shared/lobby.js';
 import { qrSvg, joinUrl } from '../../FCSEEE/shared/qr.js';
 import { el, $, fmtTime, fmtDate, serverMeter, spacedCode } from '../../FCSEEE/shared/ui.js';
+import {
+  startSetting, undoSetting, endSetting, reopenSetting, hasProgress, unfinished, approveReroll, denyReroll,
+  reviewOk, reviewRedo, recordPick, recordReroll, recordSheet, recordArt, recordSubmit, recordWithdraw,
+  privateState, missingFor, progress, stage12Complete, fieldsFor, sheetValue, settingLabel,
+  PHASE_LABELS, REVIEW_LABELS, STAGES, DEFAULT_SETTING, REVIEW_NOTE_MAX,
+} from '../../FCSEEE/shared/setting.js';
+import { SCENARIOS, ATTRIBUTE_MODES } from '../../FCSEEE/shared/deal.js';
+import { isValidDrawing } from '../../FCSEEE/shared/drawing.js';
+import { cardEl, cardName, artThumb } from '../../FCSEEE/shared/cardview.js';
 
 window.__fcseeeHost = true;
 
@@ -41,6 +52,9 @@ const app = {
   otherHostAt: 0,
   awake: null,
   closing: false, // ルームを閉じている間は、進行状態を送らない（保持データが戻ってしまうため）
+  art: {}, // チームの絵 slot → { ship: { rev, data }, alien: { rev, data } }（記録とは別に保存する）
+  slotTimers: new Map(), // チームごとの宛先へ送る予定
+  detailSlot: null, // くわしく見ているチーム
 };
 
 function errText(err) {
@@ -61,6 +75,43 @@ function rememberCode(code) {
 }
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 絵は大きいので、ルームの記録とは別のキーに保存する。
+function artKey(code, slot, kind) {
+  return `art:${code}:${slot}:${kind}`;
+}
+
+function loadArt(room) {
+  app.art = {};
+  for (const [slot, team] of Object.entries(room.teams)) {
+    if (!team.setup) continue;
+    for (const kind of ART_KINDS) {
+      const a = store.get(artKey(room.code, slot, kind));
+      if (a && a.rev === team.setup.art[kind].rev && isValidDrawing(a.data)) {
+        (app.art[slot] ||= {})[kind] = { rev: a.rev, data: a.data };
+      }
+    }
+  }
+}
+
+function saveArt(slot, kind, rev, data) {
+  (app.art[slot] ||= {})[kind] = { rev, data };
+  store.set(artKey(app.room.code, slot, kind), { rev, data });
+}
+
+function removeArt(code) {
+  for (const k of store.keys()) if (k.startsWith(`art:${code}:`)) store.remove(k);
+}
+
+// チームごとの宛先（mine と絵）の保持データを消す。
+function clearSlotRetained(link, room) {
+  for (const [slot, team] of Object.entries(room.teams)) {
+    if (!team.setup) continue;
+    const p = parseSlot(slot);
+    link.clearRetained(link.t.mine(p.g, p.t));
+    for (const kind of ART_KINDS) link.clearRetained(link.t.art(p.g, p.t, kind));
+  }
+}
 
 // ---- 接続 -----------------------------------------------------------------
 
@@ -123,6 +174,7 @@ function stopRoom() {
   for (const t of app.timers) clearInterval(t);
   app.timers = [];
   clearTimeout(app.publishTimer);
+  clearSlotTimers();
   if (app.link) app.link.stop();
   app.link = null;
   app.room = null;
@@ -173,6 +225,14 @@ function onEnvelope(e) {
       // 新しくつながった端末や、様子が変わった端末には、すぐ進行状態を送る
       // （担当になれたことと、ホストが見えていることを伝える）。
       if (!wasOnline || before !== JSON.stringify(info) || assigned) schedulePublish(300);
+      // 設定フェーズ：チームの宛先の、足りないものを送り直す（保持をしないサーバーや、端末の交代のため）
+      const team = info.slot ? room.teams[info.slot] : null;
+      if (!mismatch && team && team.setup && room.phase !== 'lobby'
+        && (info.role === 'viewer' || (info.role === 'team' && team.device === info.device))) {
+        const need = missingFor(room, info.slot, b.have);
+        if (need.mine) scheduleSlot(info.slot, 'mine', 300);
+        for (const kind of need.art) scheduleSlot(info.slot, kind, 600);
+      }
       sweep();
       if (assigned) renderRoom();
     } else if (env.type === 'bye') {
@@ -201,6 +261,34 @@ function onEnvelope(e) {
     save();
     schedulePublish(100);
     renderRoom();
+    return;
+  }
+  // 設定フェーズ
+  let result = 'invalid';
+  switch (env.type) {
+    case 'pick': result = recordPick(room, slot, b.device, b); break;
+    case 'reroll': result = recordReroll(room, slot, b.device, b); break;
+    case 'sheet': result = recordSheet(room, slot, b.device, b); break;
+    case 'submit': result = recordSubmit(room, slot, b.device, b); break;
+    case 'withdraw': result = recordWithdraw(room, slot, b.device, b); break;
+    case 'art': {
+      const r = recordArt(room, slot, b.device, b);
+      result = r.result;
+      if (result === 'changed') {
+        saveArt(slot, b.kind, b.rev, r.data);
+        scheduleSlot(slot, b.kind, 100);
+      }
+      break;
+    }
+    default:
+  }
+  if (result === 'changed') {
+    save();
+    scheduleSlot(slot, 'mine', 150);
+    renderRoom();
+  } else if (result === 'stale') {
+    // 届いたことがチーム端末に伝わっていない。いまの記録を送り直す
+    scheduleSlot(slot, 'mine', 800);
   }
 }
 
@@ -243,6 +331,52 @@ async function sendRollcall() {
   } catch { /* 次の機会に */ }
 }
 
+// チームごとの宛先へ送る予定を立てる。what … 'mine' | 'ship' | 'alien'
+function scheduleSlot(slot, what, delay = 300) {
+  const key = `${slot}:${what}`;
+  if (app.slotTimers.has(key)) return; // すでに予定がある（その時点の最新を送る）
+  app.slotTimers.set(key, setTimeout(() => {
+    app.slotTimers.delete(key);
+    if (what === 'mine') publishMine(slot);
+    else publishArt(slot, what);
+  }, delay));
+}
+
+function scheduleAllMine(delay = 200) {
+  for (const [slot, team] of Object.entries(app.room.teams)) if (team.setup) scheduleSlot(slot, 'mine', delay);
+}
+
+function clearSlotTimers() {
+  for (const t of app.slotTimers.values()) clearTimeout(t);
+  app.slotTimers.clear();
+}
+
+async function publishRetained(topic, type, body) {
+  const link = app.link;
+  if (!link || app.closing || link.onlineCount === 0) return;
+  try {
+    const { bytes } = await link.pack(topic, type, body);
+    if (app.closing || app.link !== link) return;
+    link.sendBytes(topic, bytes, { retain: true });
+  } catch { /* 次の送り直しにまかせる */ }
+}
+
+function publishMine(slot) {
+  if (!app.room || !app.link) return;
+  const body = privateState(app.room, slot);
+  const p = parseSlot(slot);
+  if (body && p) publishRetained(app.link.t.mine(p.g, p.t), 'mine', body);
+}
+
+function publishArt(slot, kind) {
+  if (!app.room || !app.link) return;
+  const team = app.room.teams[slot];
+  const a = app.art[slot] && app.art[slot][kind];
+  const p = parseSlot(slot);
+  if (!team || !team.setup || !a || !p || a.rev !== team.setup.art[kind].rev) return;
+  publishRetained(app.link.t.art(p.g, p.t, kind), 'art', { kind, slot, dealId: app.room.dealId, rev: a.rev, data: a.data });
+}
+
 // ---- 操作 -----------------------------------------------------------------
 
 function approve(req) {
@@ -283,11 +417,15 @@ async function closeRoom() {
   for (const t of app.timers) clearInterval(t);
   app.timers = [];
   clearTimeout(app.publishTimer);
+  clearSlotTimers();
+  const room = app.room;
   if (link && link.onlineCount > 0) {
     link.clearRetained(link.t.state); // 公開サーバーの保持データを空にする
+    clearSlotRetained(link, room);
     await wait(800);
   }
   stopRoom();
+  removeArt(room.code);
   store.remove('room');
   $('close-btn').disabled = false;
   showSetup();
@@ -302,10 +440,12 @@ async function closeSaved(saved) {
     link.start();
     if (await link.waitOnline(10000)) {
       link.clearRetained(link.t.state);
+      clearSlotRetained(link, saved);
       await wait(800);
     }
     link.stop();
   } catch { /* 閉じられなくても、14日で時間切れになる */ }
+  removeArt(saved.code);
   store.remove('room');
   $('resume-close').disabled = false;
   showSetup();
@@ -356,7 +496,26 @@ function slotView(slot) {
     : null;
   return el('div', { class: 'slot', 'data-slot': slot },
     el('div', { class: 'line' }, name, conn),
-    el('div', { class: 'line' }, greet, viewers, actions));
+    el('div', { class: 'line' }, greet, viewers, actions),
+    team.setup ? settingLine(slot, team.setup) : null);
+}
+
+// 設定フェーズの進み具合
+function settingLine(slot, s) {
+  const p = progress(s);
+  const mark = (ok) => (ok ? '✓' : '－');
+  const tags = [
+    el('span', { class: `tag ${p.picked ? 'ok' : 'wait'}` }, `属性 ${mark(p.picked)}`),
+    p.stage1 === null ? null : el('span', { class: `tag ${p.stage1 ? 'ok' : 'wait'}` }, `段階1 ${mark(p.stage1)}`),
+    el('span', { class: `tag ${p.stage2 ? 'ok' : 'wait'}` }, `段階2 ${mark(p.stage2)}`),
+    el('span', { class: 'tag wait' }, `段階3 ${p.stage3.filled}/${p.stage3.total}`),
+  ];
+  const r = s.review.status;
+  const reviewCls = { none: 'wait', waiting: 'warn', ok: 'ok', redo: 'bad' }[r];
+  return el('div', { class: 'line setting-line' }, tags,
+    el('span', { class: `tag ${reviewCls}`, 'data-review': r }, r === 'waiting' ? '確認待ち！' : REVIEW_LABELS[r]),
+    s.reroll.request ? el('span', { class: 'tag warn' }, '引き直しの申し出') : null,
+    el('button', { type: 'button', onclick: () => openDetail(slot) }, '見る'));
 }
 
 function renderRoom() {
@@ -401,7 +560,181 @@ function renderRoom() {
       el('h3', {}, `グループ${g}`),
       ...TEAMS.map((t) => slotView(`g${g}${t}`))));
   }
+  renderPhase();
+  renderRerolls();
+  if (app.detailSlot && $('detail').open) renderDetail(app.detailSlot);
   renderBanner();
+}
+
+// ---- 進行（設定フェーズ） -----------------------------------------------------
+
+function renderPhase() {
+  const room = app.room;
+  $('phase-name').textContent = PHASE_LABELS[room.phase] || room.phase;
+  $('phase-setting-label').textContent = settingLabel(room.setting);
+  $('setting-form').hidden = room.phase !== 'lobby';
+  $('setting-controls').hidden = room.phase !== 'setting';
+  $('ready-controls').hidden = room.phase !== 'ready';
+  $('home-row').hidden = $('scenario').value !== 'visit';
+  if (room.phase === 'lobby') return;
+  const setups = Object.values(room.teams).map((t) => t.setup).filter(Boolean);
+  const picked = setups.filter((s) => s.deal.attributes.length > 0).length;
+  const waiting = setups.filter((s) => s.review.status === 'waiting').length;
+  const ok = setups.filter((s) => s.review.status === 'ok').length;
+  $('setting-counts').textContent = `属性を選んだ ${picked}/${setups.length} ・ 確認待ち ${waiting} ・ 確認ずみ ${ok}/${setups.length}`;
+  $('undo-setting').hidden = room.phase !== 'setting' || hasProgress(room);
+}
+
+function afterSettingChange({ all = false, slot = null } = {}) {
+  save();
+  if (all) scheduleAllMine(100);
+  if (slot) scheduleSlot(slot, 'mine', 50);
+  schedulePublish(50);
+  renderRoom();
+}
+
+function startSettingPhase() {
+  const setting = { scenario: $('scenario').value, home: $('home').value, mode: $('mode').value };
+  if (!window.confirm(`カードを配って、設定フェーズを始めますか？\n${settingLabel(setting)}\n`
+    + '（だれかが書き始めたあとは、配り直せません）')) return;
+  startSetting(app.room, setting);
+  app.art = {};
+  afterSettingChange({ all: true });
+}
+
+async function undoSettingPhase() {
+  if (!window.confirm('配ったカードを消して、「参加と練習」にもどしますか？')) return;
+  const room = app.room;
+  const before = { ...room, teams: Object.fromEntries(Object.entries(room.teams).map(([k, v]) => [k, { ...v }])) };
+  if (!undoSetting(room)) {
+    window.alert('もう書き始めたチームがあるので、配り直せません。');
+    return;
+  }
+  clearSlotTimers();
+  if (app.link && app.link.onlineCount > 0) clearSlotRetained(app.link, before);
+  removeArt(room.code);
+  app.art = {};
+  afterSettingChange();
+}
+
+function endSettingPhase() {
+  const left = unfinished(app.room);
+  const list = left.map((u) => `・${slotLabel(u.slot)}：${u.notes.join('、')}`).join('\n');
+  const msg = (left.length ? `まだ終わっていないチームがあります。\n${list}\n\nそれでも` : '')
+    + '設定フェーズを終えますか？\n段階1と2（宇宙船と異星人の絵と説明）が確定します。';
+  if (!window.confirm(msg)) return;
+  endSetting(app.room);
+  afterSettingChange({ all: true });
+}
+
+function reopenSettingPhase() {
+  if (!window.confirm('設定フェーズにもどしますか？\n段階1と2を、もう一度直せるようになります。')) return;
+  reopenSetting(app.room);
+  afterSettingChange({ all: true });
+}
+
+const REROLL_LABELS = { ship: '宇宙船カード', appearance: '外見カード', purpose: '目的カード', attributes: '属性カード（配り直し）' };
+
+function renderRerolls() {
+  const room = app.room;
+  const reqs = Object.entries(room.teams).filter(([, t]) => t.setup && t.setup.reroll.request);
+  $('rerolls-box').hidden = reqs.length === 0;
+  const list = $('rerolls');
+  list.replaceChildren();
+  for (const [slot, team] of reqs) {
+    const { kind } = team.setup.reroll.request;
+    const current = kind === 'attributes' ? '' : `（いまのカード：${cardName(kind, team.setup.deal[kind])}）`;
+    list.append(el('li', { 'data-slot': slot },
+      `${slotLabel(slot)} が、${REROLL_LABELS[kind]}の引き直しをたのんでいます${current}。 `,
+      el('button', { type: 'button', onclick: () => approveRerollFor(slot) }, '引き直す'), ' ',
+      el('button', { type: 'button', class: 'secondary', onclick: () => denyRerollFor(slot) }, '断る')));
+  }
+}
+
+function approveRerollFor(slot) {
+  if (!approveReroll(app.room, slot)) return;
+  afterSettingChange({ slot });
+}
+
+function denyRerollFor(slot) {
+  if (!denyReroll(app.room, slot)) return;
+  afterSettingChange({ slot });
+}
+
+// ---- チームの設定をくわしく見る・確認する ------------------------------------------
+
+function openDetail(slot) {
+  app.detailSlot = slot;
+  renderDetail(slot);
+  if (!$('detail').open) $('detail').showModal();
+}
+
+function renderDetail(slot) {
+  const room = app.room;
+  const s = room.teams[slot] && room.teams[slot].setup;
+  const body = $('detail-body');
+  const note = $('redo-note');
+  if (note && document.activeElement === note) return; // 書き直しのことばを書いている間は作り直さない
+  $('detail-title').textContent = slotLabel(slot);
+  if (!s) {
+    body.replaceChildren(el('p', {}, 'まだカードを配っていません。'));
+    return;
+  }
+  const d = s.deal;
+  const cards = el('div', { class: 'cards' },
+    d.ship ? cardEl('ship', d.ship, { hints: false }) : null,
+    cardEl('appearance', d.appearance, { hints: false }),
+    cardEl('purpose', d.purpose, { hints: false }),
+    (d.attributes.length ? d.attributes : []).map((id) => cardEl('attribute', id, { hints: false })));
+  const attrNote = d.attributes.length ? null
+    : el('p', { class: 'muted' }, `属性カードは選んでいる途中です（配った${d.attributeOffer.length}枚：`
+      + `${d.attributeOffer.map((id) => cardName('attribute', id)).join('、')}）`);
+
+  const r = s.review;
+  const reviewBox = el('div', { class: 'panel review-panel', 'data-status': r.status },
+    el('h3', { style: 'margin-top:0' }, `段階1・2の確認：${REVIEW_LABELS[r.status]}`));
+  if (room.phase === 'setting') {
+    const complete = stage12Complete(s);
+    if (!complete) reviewBox.append(el('p', { class: 'muted' }, '段階1と2（絵と説明）が、まだそろっていません。'));
+    const noteInput = el('input', { type: 'text', id: 'redo-note', maxlength: String(REVIEW_NOTE_MAX),
+      placeholder: '書き直してほしいこと（チームに伝わります）', 'aria-label': '書き直してほしいこと' });
+    reviewBox.append(
+      el('p', { class: 'row' },
+        el('button', { type: 'button', id: 'review-ok', disabled: !complete || r.status === 'ok',
+          onclick: () => { if (reviewOk(app.room, slot)) afterSettingChange({ slot }); } }, 'OK（相手に見せてよい）')),
+      el('p', { class: 'row' }, noteInput,
+        el('button', { type: 'button', class: 'secondary', id: 'review-redo', disabled: r.status === 'none' || r.status === 'redo',
+          onclick: () => {
+            if (reviewRedo(app.room, slot, $('redo-note').value || '書き直してください')) afterSettingChange({ slot });
+          } }, '書き直してもらう')));
+    if (r.status === 'redo' && r.note) reviewBox.append(el('p', { class: 'muted' }, `伝えたこと：「${r.note}」`));
+  } else {
+    reviewBox.append(el('p', { class: 'muted' }, '設定フェーズが終わったので、段階1と2は確定しています。'));
+  }
+
+  const art = app.art[slot] || {};
+  const stageBox = (stage) => {
+    const box = el('div', { class: 'panel stage' }, el('h3', {}, `段階${stage}　${STAGES[stage].name}`),
+      el('p', { class: 'when' }, STAGES[stage].when));
+    const kind = { 1: 'ship', 2: 'alien' }[stage];
+    if (stage === 1 && !d.ship) {
+      box.append(el('p', { class: 'muted' }, '母星で迎える側なので、宇宙船はありません。'));
+      return box;
+    }
+    if (kind) {
+      const a = art[kind];
+      box.append(el('div', { class: 'art', 'data-art': kind },
+        artThumb(a && a.rev === s.art[kind].rev ? a.data : null, kind === 'ship' ? '宇宙船の絵' : '異星人の姿の絵')));
+    }
+    for (const f of fieldsFor(s).filter((x) => x.stage === stage)) {
+      const v = sheetValue(s, f.id);
+      box.append(el('div', { class: 'field', 'data-field': f.id },
+        el('strong', {}, f.label),
+        el('p', { class: v ? 'sheet-text' : 'muted' }, v || '（まだ書いていません）')));
+    }
+    return box;
+  };
+  body.replaceChildren(cards, attrNote, reviewBox, stageBox(1), stageBox(2), stageBox(3));
 }
 
 function showSetup() {
@@ -425,6 +758,7 @@ async function resume(saved) {
   $('resume-btn').disabled = true;
   try {
     const link = await makeLink(saved.code);
+    loadArt(saved);
     startRoom(link, saved);
   } catch (err) {
     $('setup-status').textContent = errText(err);
@@ -441,6 +775,8 @@ async function create(groups) {
   $('setup-status').textContent = '参加番号を決めています…';
   try {
     const { link, room } = await allocateRoom(groups);
+    if (saved) removeArt(saved.code);
+    app.art = {};
     startRoom(link, room);
   } catch (err) {
     $('setup-status').textContent = errText(err);
@@ -461,6 +797,23 @@ async function boot() {
     create(Number(sel.value));
   });
   $('close-btn').addEventListener('click', () => { closeRoom(); });
+  for (const sc of Object.values(SCENARIOS)) {
+    $('scenario').append(el('option', { value: sc.id, selected: sc.id === DEFAULT_SETTING.scenario }, sc.label));
+  }
+  for (const m of Object.values(ATTRIBUTE_MODES)) {
+    $('mode').append(el('option', { value: m.id, selected: m.id === DEFAULT_SETTING.mode }, m.label));
+  }
+  $('home').value = DEFAULT_SETTING.home;
+  $('scenario').addEventListener('change', () => { $('home-row').hidden = $('scenario').value !== 'visit'; });
+  $('setting-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    startSettingPhase();
+  });
+  $('end-setting').addEventListener('click', () => endSettingPhase());
+  $('undo-setting').addEventListener('click', () => { undoSettingPhase(); });
+  $('reopen-setting').addEventListener('click', () => reopenSettingPhase());
+  $('detail-close').addEventListener('click', () => { app.detailSlot = null; $('detail').close(); });
+  $('detail').addEventListener('close', () => { app.detailSlot = null; });
   onVisible(() => {
     if (!app.link) return;
     app.link.nudge();
