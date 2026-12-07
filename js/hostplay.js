@@ -1,6 +1,6 @@
-// ホストの「接近フェーズ」と「接触フェーズ」の画面（作る順番の4番目）。
+// ホストの「接近フェーズ」「接触フェーズ」「ネタばれタイム」の画面（作る順番の4番目と5番目）。
 //
-// 決まり（時間割、配達、接触の判定）は FCSEEE/shared/approach.js にある。
+// 決まり（時間割、配達、接触の判定）は FCSEEE/shared/approach.js、ネタばれタイムの記録は FCSEEE/shared/reveal.js にある。
 // ここは画面だけを受け持ち、記録が変わったら ctx.afterPlayChange() で保存と送信を host.js にまかせる。
 
 import { el, $ } from '../../FCSEEE/shared/ui.js';
@@ -12,8 +12,9 @@ import {
   leftMs, pauseTimer, resumeTimer, extendTimer, startApproach, advance, currentStep, undecided, startContact, endContact,
   undoApproach, setMeeting, returnSend, contactLabel,
 } from '../../FCSEEE/shared/approach.js';
+import { startReveal, endReveal, undoReveal, setQuestions, questionsOf } from '../../FCSEEE/shared/reveal.js';
 
-let ctx = null; // { app, afterPlayChange({ items, cleared }), sendArtOf(slot, step), renderRoom }
+let ctx = null; // { app, afterPlayChange({ items, cleared, reveal }), sendArtOf(slot, step) }
 const MIN = 60 * 1000;
 
 export function hostPlayInit(c) {
@@ -28,7 +29,7 @@ export function hostPlayInit(c) {
     if (p) fillForm({ ...readForm(), ...p }, preset.value);
     updateForm();
   });
-  for (const id of ['long-min', 'short-min', 'contact-min']) {
+  for (const id of ['long-min', 'short-min', 'contact-min', 'reveal-min']) {
     $(id).addEventListener('input', () => { $('time-preset').value = 'custom'; updateForm(); });
   }
   for (const id of ['pattern', 'first', 'turns', 'long-turns', 'notice-turn', 'rule', 'max-chars', 'talk-min']) {
@@ -46,6 +47,16 @@ export function hostPlayInit(c) {
   $('contact-pause').addEventListener('click', () => togglePause());
   $('contact-extend').addEventListener('click', () => extend());
   for (const id of ['undo-approach', 'undo-contact']) $(id).addEventListener('click', () => undoApproachPhase());
+  $('start-reveal').addEventListener('click', () => startRevealPhase());
+  $('end-reveal').addEventListener('click', () => endRevealPhase());
+  $('reveal-pause').addEventListener('click', () => togglePause());
+  $('reveal-extend').addEventListener('click', () => extend());
+  $('undo-reveal').addEventListener('click', () => undoRevealPhase());
+  $('questions-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    saveQuestions();
+  });
+  $('questions').addEventListener('input', () => { $('questions').dataset.dirty = '1'; });
   $('meetings-form').addEventListener('submit', (e) => {
     e.preventDefault();
     saveMeetings();
@@ -71,6 +82,7 @@ function fillForm(s, presetId) {
   $('max-chars').value = String(s.maxChars);
   $('contact-min').value = String(s.contactMin);
   $('talk-min').value = String(s.talkMin);
+  $('reveal-min').value = String(s.revealMin);
 }
 
 function readForm() {
@@ -87,6 +99,7 @@ function readForm() {
     maxChars: n('max-chars'),
     contactMin: n('contact-min'),
     talkMin: n('talk-min'),
+    revealMin: n('reveal-min'),
   };
 }
 
@@ -100,7 +113,7 @@ function updateForm() {
   const turns = s.pattern === 'simultaneous'
     ? `遠距離${s.longMin}分×${s.longTurns}ターン（同時）＋近距離${s.shortMin}分の交互×${s.turns - s.longTurns}ターン`
     : `${s.shortMin}分の交互×${s.turns}ターン`;
-  $('approach-total').textContent = `接近フェーズ 合計${totalMinutes(s)}分（${turns}）・接触フェーズ ${s.contactMin}分`;
+  $('approach-total').textContent = `接近フェーズ 合計${totalMinutes(s)}分（${turns}）・接触フェーズ ${s.contactMin}分・ネタばれタイム ${s.revealMin}分`;
 }
 
 function startApproachPhase() {
@@ -174,6 +187,82 @@ function undoApproachPhase() {
   if (cleared) ctx.afterPlayChange({ cleared });
 }
 
+// ---- ネタばれタイム ---------------------------------------------------------------------
+
+function startRevealPhase() {
+  const r = room();
+  const noUrl = [];
+  for (let g = 1; g <= r.groups; g += 1) if (!(r.meetings && r.meetings[g])) noUrl.push(g);
+  const msg = 'ネタばれタイムを始めますか？\n'
+    + '全グループの両チームに、おたがいの設定シート全部と、通信ごとの「伝えたかったこと」「受け取った意味」が出ます。\n'
+    + (r.play.stage === 'contact' ? '接触フェーズの時間は終わります。\n' : '')
+    + '接触フェーズの記録欄（相手が言ったこと・考えたこと）は、ここで確定します。'
+    + (noUrl.length ? `\n\nWeb会議のアドレスがないグループ：${noUrl.join('、')}（あとから入れられます）` : '');
+  if (!window.confirm(msg)) return;
+  if (startReveal(r)) ctx.afterPlayChange({ reveal: 'start' });
+}
+
+function endRevealPhase() {
+  if (!window.confirm('ネタばれタイムを終えますか？\n（記録は、このあともチーム端末で見られます。話し合いの記録欄も書けます）')) return;
+  if (endReveal(room())) ctx.afterPlayChange({});
+}
+
+function undoRevealPhase() {
+  if (!window.confirm('ネタばれタイムをやめて、接触フェーズ（終わったところ）にもどしますか？\n'
+    + 'チーム端末から記録が消えます。書いた話し合いの記録は残ります。')) return;
+  if (undoReveal(room())) ctx.afterPlayChange({ revealCleared: true });
+}
+
+function renderReveal(r) {
+  const p = r.play;
+  $('reveal-running').hidden = p.stage !== 'reveal';
+  $('reveal-ended').hidden = p.stage !== 'done';
+  $('reveal-pause').textContent = p.timer && p.timer.running ? '時間を止める' : '時間を動かす';
+  const list = $('reveal-groups');
+  list.replaceChildren();
+  for (let g = 1; g <= r.groups; g += 1) {
+    const url = r.meetings && r.meetings[g];
+    const wrote = TEAMS.filter((t) => {
+      const n = r.teams[slotId(g, t)].play.notes.discuss;
+      return n && n.text.trim();
+    });
+    list.append(el('li', { 'data-group': String(g) }, `グループ${g}：`,
+      el('span', { class: 'tag wait' }, contactLabel(r, g) || '―'),
+      el('span', { class: `tag ${url ? 'ok' : 'warn'}` }, url ? '会議のアドレス ✓' : '会議のアドレスがありません'),
+      el('span', { class: `tag ${wrote.length === 2 ? 'ok' : 'wait'}` }, `話し合いの記録 ${wrote.length}/2チーム`),
+      ' ', el('a', { href: `print.html?g=${g}`, target: '_blank', rel: 'noopener' }, '記録を開く')));
+  }
+}
+
+function renderQuestions() {
+  const ta = $('questions');
+  if (document.activeElement === ta || ta.dataset.dirty) return;
+  const v = questionsOf(room()).join('\n');
+  if (ta.value !== v) ta.value = v;
+}
+
+function saveQuestions() {
+  const r = room();
+  setQuestions(r, $('questions').value);
+  delete $('questions').dataset.dirty;
+  $('questions').value = questionsOf(r).join('\n');
+  $('questions-saved').textContent = '✓ 保存しました';
+  setTimeout(() => { $('questions-saved').textContent = ''; }, 3000);
+  ctx.afterPlayChange({});
+}
+
+function renderPrintLinks() {
+  const r = room();
+  const box = $('print-links');
+  if (box.dataset.key === String(r.groups)) return;
+  box.dataset.key = String(r.groups);
+  const links = [el('a', { class: 'button', href: 'print.html', target: '_blank', rel: 'noopener', id: 'print-all' }, '全グループ')];
+  for (let g = 1; g <= r.groups; g += 1) {
+    links.push(el('a', { class: 'button secondary', href: `print.html?g=${g}`, target: '_blank', rel: 'noopener', 'data-group': String(g) }, `グループ${g}`));
+  }
+  box.replaceChildren(...links);
+}
+
 function choiceLabel(v) {
   if (v === 'yes') return '接触する';
   if (v === 'no') return '接触しない';
@@ -188,7 +277,7 @@ export function fmtLeft(ms) {
 // 1秒ごとに時計だけを書き直す
 export function renderClock() {
   const r = room();
-  for (const id of ['play-clock', 'contact-clock']) {
+  for (const id of ['play-clock', 'contact-clock', 'reveal-clock']) {
     const box = $(id);
     if (!box) continue;
     if (!r || !r.play || !r.play.timer) { box.textContent = ''; continue; }
@@ -204,10 +293,19 @@ export function renderPlayControls() {
   $('approach-form').hidden = phase !== 'ready';
   $('approach-controls').hidden = phase !== 'approach';
   $('contact-controls').hidden = phase !== 'contact';
-  $('meetings-box').hidden = !['ready', 'approach', 'contact'].includes(phase);
-  if (phase === 'ready' || phase === 'approach' || phase === 'contact') renderMeetings();
+  $('reveal-controls').hidden = phase !== 'reveal';
+  const later = ['ready', 'approach', 'contact', 'reveal'].includes(phase);
+  $('meetings-box').hidden = !later;
+  $('questions-box').hidden = !later;
+  $('print-box').hidden = !r.play;
+  if (later) {
+    renderMeetings();
+    renderQuestions();
+  }
+  if (r.play) renderPrintLinks();
   if (phase === 'approach') renderApproach(r);
   if (phase === 'contact') renderContact(r);
+  if (phase === 'reveal') renderReveal(r);
   renderClock();
 }
 
@@ -381,6 +479,11 @@ export function playLine(slot) {
   if (r.play.stage === 'decide') {
     tags.push(el('span', { class: `tag ${mp.choice.value ? 'ok' : 'wait'}` }, choiceLabel(mp.choice.value)));
   }
+  if (r.phase === 'reveal') {
+    const n = mp.notes.discuss;
+    const wrote = !!(n && n.text.trim());
+    tags.push(el('span', { class: `tag ${wrote ? 'ok' : 'wait'}` }, wrote ? '話し合いの記録 ✓' : '話し合いの記録 まだ'));
+  }
   tags.push(el('span', { class: 'tag wait' }, `受信 ${mp.inbox.length}`));
   return el('div', { class: 'line play-line' }, tags);
 }
@@ -435,10 +538,10 @@ export function playDetail(slot) {
     if (mp.sends[step]) continue; // 自分の番に書いたものは上に出した
     box.append(el('p', { class: 'intent' }, `ステップ${step + 1}の予想メモ：${n.text}`));
   }
-  if (r.play.stage === 'decide' || r.phase === 'contact') {
+  if (r.play.stage === 'decide' || r.phase === 'contact' || r.phase === 'reveal') {
     box.append(el('p', {}, `接触するか：${choiceLabel(mp.choice.value)}`));
   }
-  for (const [key, label] of [['heard', '相手が言ったこと'], ['thought', 'そこから考えたこと']]) {
+  for (const [key, label] of [['heard', '相手が言ったこと'], ['thought', 'そこから考えたこと'], ['discuss', 'ネタばれタイムの話し合い']]) {
     if (notes[key] && notes[key].text) box.append(el('p', { class: 'intent' }, `${label}：${notes[key].text}`));
   }
   return box;

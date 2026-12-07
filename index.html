@@ -40,6 +40,7 @@
     .meet-row input { font: inherit; flex: 1 1 360px; padding: 6px 10px; border: 2px solid var(--line); border-radius: 8px; }
     .bad-text { color: var(--bad); font-weight: 700; }
     .play-line .tag { font-weight: 400; }
+    #questions { width: 100%; font: inherit; padding: 8px 10px; border: 2px solid var(--line); border-radius: 8px; }
   </style>
   <script type="module" src="js/host.js"></script>
 </head>
@@ -156,6 +157,7 @@
         <p class="row nums">
           <label>接触フェーズ（分） <input type="number" id="contact-min" min="5" max="120"></label>
           <label>話す前の協議の目安（分） <input type="number" id="talk-min" min="1" max="10"></label>
+          <label>ネタばれタイム（分） <input type="number" id="reveal-min" min="5" max="90"></label>
         </p>
         <p class="counts" id="approach-total"></p>
         <p class="row"><button type="submit" id="start-approach">接近フェーズを始める</button></p>
@@ -192,10 +194,28 @@
           </p>
         </div>
         <div id="contact-ended" hidden>
-          <p>接触フェーズが終わりました。「ネタばれ」は次の段階で作ります。</p>
+          <p>接触フェーズが終わりました。チームの記録欄（相手が言ったこと・考えたこと）は、ネタばれタイムを始めるまで書けます。</p>
         </div>
         <ul id="contact-groups" class="requests"></ul>
+        <p class="row"><button type="button" id="start-reveal">ネタばれタイムを始める</button></p>
+        <p><small>始めると、全グループの両チームに、おたがいの設定シート全部と、通信ごとの「伝えたかったこと」「受け取った意味」が出ます。Web会議のアドレスがあるグループには、話し合いの会議のボタンも出ます。</small></p>
         <p class="row"><button type="button" id="undo-contact" class="secondary">接近フェーズをやり直す</button></p>
+      </div>
+
+      <div id="reveal-controls" hidden>
+        <div id="reveal-running">
+          <p class="clock" id="reveal-clock"></p>
+          <p class="row">
+            <button type="button" id="end-reveal">ネタばれタイムを終える</button>
+            <button type="button" id="reveal-pause" class="secondary">時間を止める</button>
+            <button type="button" id="reveal-extend" class="secondary">＋1分</button>
+          </p>
+        </div>
+        <div id="reveal-ended" hidden>
+          <p>ネタばれタイムが終わりました。下の「記録の印刷」から、グループごとの記録を印刷できます。</p>
+        </div>
+        <ul id="reveal-groups" class="requests"></ul>
+        <p class="row"><button type="button" id="undo-reveal" class="secondary">ネタばれタイムをやめて、接触フェーズにもどす</button></p>
       </div>
     </div>
 
@@ -207,8 +227,8 @@
 
     <div id="meetings-box" class="panel" hidden>
       <form id="meetings-form">
-        <h2 style="margin-top:0">Web会議（接触フェーズ）</h2>
-        <p><small>Google Meet や Zoom の会議を用意して、アドレス（https:// で始まるもの）を入れます。接触フェーズが始まると、接触したグループの2チームにだけ「会議に参加する」ボタンが出ます。カメラはオフ、話すのは連絡員だけで交互に、録画はしない、で行います。</small></p>
+        <h2 style="margin-top:0">Web会議（接触フェーズ・ネタばれタイム）</h2>
+        <p><small>Google Meet や Zoom の会議を用意して、アドレス（https:// で始まるもの）を入れます。接触フェーズが始まると、接触したグループの2チームにだけ「会議に参加する」ボタンが出ます。カメラはオフ、話すのは連絡員だけで交互に、録画はしない、で行います。ネタばれタイムでは、すれ違ったグループもふくめた全グループの2チームに、同じ会議のボタンが出ます（両チームで話し合い。カメラはオフ、録画はしない）。</small></p>
         <p><label><input type="checkbox" id="meet-same"> 全グループで同じアドレスを使う（ブレイクアウトルームを使うときなど）</label></p>
         <div id="meetings-list"></div>
         <p class="row">
@@ -217,6 +237,24 @@
           <span id="meetings-error" class="bad-text" role="alert"></span>
         </p>
       </form>
+    </div>
+
+    <div id="questions-box" class="panel" hidden>
+      <form id="questions-form">
+        <h2 style="margin-top:0">ネタばれタイムの話し合いの問い</h2>
+        <p><small>1行に1つ（8つまで、1つ80文字まで）。チーム端末のネタばれタイムの画面に出ます。ネタばれタイムの間に変えると、すぐにチーム端末の問いも変わります。空にして保存すると、はじめの問いにもどります。</small></p>
+        <textarea id="questions" rows="5" maxlength="800" aria-label="話し合いの問い（1行に1つ）"></textarea>
+        <p class="row">
+          <button type="submit" id="questions-save">保存する</button>
+          <span id="questions-saved" role="status"></span>
+        </p>
+      </form>
+    </div>
+
+    <div id="print-box" class="panel" hidden>
+      <h2 style="margin-top:0">記録の印刷</h2>
+      <p><small>グループごとの記録（両チームのカードと設定シート、通信ごとの「伝えたかったこと」と「受け取った意味」、予想メモ、接触とネタばれタイムの話し合いの記録）を別のタブで開いて、印刷やPDFへの保存ができます。チームの中だけのメモもふくむので、配るときは気をつけてください。記録はこの端末の中から読むだけで、どこにも送りません。</small></p>
+      <p class="row" id="print-links"></p>
     </div>
 
     <div id="rerolls-box" class="panel" hidden>
@@ -236,6 +274,7 @@
     <p class="row" style="margin-top:24px">
       <button type="button" id="close-btn" class="secondary">ルームを閉じる</button>
       <a href="../FCSEEE/check.html">接続テスト</a>
+      <a href="../FCSEEE/paper.html" target="_blank" rel="noopener">紙の予備（伝達カードと設定シート）</a>
     </p>
   </section>
 

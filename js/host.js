@@ -6,7 +6,8 @@
 // 設定フェーズでは、チームごとの設定（カード・設定シート・絵）を記録し、
 // チームごとの宛先（mine・art）に保持つきで送り返す。名乗りの「持っているもの」が古ければ送り直す。
 // 接近・接触フェーズでは、時間を進め、決まった通信をステップの終わりに相手の受信箱（inbox/{n}）へ配る。
-// 画面は js/hostplay.js。
+// ネタばれタイムでは、グループの記録をグループの宛先（reveal、絵は reveal/art/{番号}）へ送る。
+// 画面は js/hostplay.js。記録の印刷は print.html（この端末に保存した記録を読むだけ）。
 
 import { resolveBrokers } from '../../FCSEEE/shared/brokers.js';
 import { RoomLink, loadMqtt } from '../../FCSEEE/shared/link.js';
@@ -34,6 +35,7 @@ import { cardEl, cardName, artThumb } from '../../FCSEEE/shared/cardview.js';
 import {
   publicPlay, minePayload, inboxPayload, missingInbox, recordSend, recordNote, recordChoice, timeUp, advance, STATE_TICK_MS,
 } from '../../FCSEEE/shared/approach.js';
+import { revealPayload, missingReveal, artIdsOf, artRefOf } from '../../FCSEEE/shared/reveal.js';
 import { hostPlayInit, renderPlayControls, renderClock, playLine, playDetail } from './hostplay.js';
 
 window.__fcseeeHost = true;
@@ -63,6 +65,7 @@ const app = {
   detailSlot: null, // くわしく見ているチーム
   sendArt: new Map(), // 通信につけた絵 'slot:step' → data（この端末に保存したものを読んだ分）
   lastStateAt: 0, // 最後に進行状態を送った時刻（時間が動いている間は5秒ごとに送る）
+  revealSent: 0, // 最後に送ったネタばれタイムの記録の版
 };
 
 function errText(err) {
@@ -153,7 +156,7 @@ function clearInboxes(link, list) {
   }
 }
 
-// チームごとの宛先（mine・絵・受信箱）の保持データを消す。
+// チームごとの宛先（mine・絵・受信箱）と、グループの宛先（ネタばれタイムの記録）の保持データを消す。
 function clearSlotRetained(link, room) {
   for (const [slot, team] of Object.entries(room.teams)) {
     if (!team.setup) continue;
@@ -161,6 +164,15 @@ function clearSlotRetained(link, room) {
     link.clearRetained(link.t.mine(p.g, p.t));
     for (const kind of ART_KINDS) link.clearRetained(link.t.art(p.g, p.t, kind));
     if (team.play) clearInboxes(link, [{ slot, count: team.play.inbox.length }]);
+  }
+  if (room.play && room.play.revealRev) clearReveal(link, room);
+}
+
+// ネタばれタイムの記録と絵の保持データを消す。
+function clearReveal(link, room) {
+  for (let g = 1; g <= room.groups; g += 1) {
+    link.clearRetained(link.t.reveal(g));
+    for (const id of artIdsOf(room, g)) link.clearRetained(link.t.revealArt(g, id));
   }
 }
 
@@ -206,6 +218,7 @@ function startRoom(link, room) {
   app.prevOnline = new Set();
   app.summaryKey = '';
   app.closing = false;
+  app.revealSent = room.phase === 'reveal' && room.play ? room.play.revealRev : 0; // チーム端末は名乗りで足りない分を頼む
   save();
   link.addEventListener('status', onStatus);
   link.addEventListener('envelope', onEnvelope);
@@ -245,16 +258,31 @@ function playTick() {
   renderClock();
 }
 
-// 接近・接触フェーズの記録が変わったあと：保存して、受信箱・mine・進行状態を送り、画面を書き直す。
+// 接近・接触フェーズ・ネタばれタイムの記録が変わったあと：保存して、受信箱・mine・記録・進行状態を送り、画面を書き直す。
 //   items … 新しく受信箱に入ったもの [{ slot, n }]　cleared … 消した受信箱 [{ slot, count }]
-function afterPlayChange({ items = [], cleared = null } = {}) {
+//   reveal … 'start' ならネタばれタイムの記録と絵を全部送る　revealCleared … ネタばれタイムをやめた
+function afterPlayChange({ items = [], cleared = null, reveal = null, revealCleared = false } = {}) {
+  const room = app.room;
   save();
   if (cleared) {
     clearSlotTimers();
     if (app.link && app.link.onlineCount > 0) clearInboxes(app.link, cleared);
-    removeSendArt(app.room.code);
+    removeSendArt(room.code);
+  }
+  if (revealCleared) {
+    clearGroupTimers();
+    if (app.link && app.link.onlineCount > 0) clearReveal(app.link, room);
+    app.revealSent = 0;
   }
   for (const { slot, n } of items) scheduleSlot(slot, `inbox:${n}`, 40);
+  // 記録の版が変わったら（始めた・会議のアドレスや問いを変えた・終えた）、全グループに送る
+  if (room.phase === 'reveal' && room.play.revealRev !== app.revealSent) {
+    app.revealSent = room.play.revealRev;
+    for (let g = 1; g <= room.groups; g += 1) {
+      scheduleGroup(g, 'reveal', 80);
+      if (reveal === 'start') artIdsOf(room, g).forEach((id, i) => scheduleGroup(g, `art:${id}`, 300 + i * 120));
+    }
+  }
   scheduleAllMine(60); // 進行状態とほぼ同時に（チーム端末の「受け取っています」を短くする）
   schedulePublish(50);
   renderRoom();
@@ -325,6 +353,13 @@ function onEnvelope(e) {
         if (team.play) {
           const have = b.have && typeof b.have === 'object' ? b.have.inbox : 0;
           for (const n of missingInbox(room, info.slot, have)) scheduleSlot(info.slot, `inbox:${n}`, 500);
+        }
+        // ネタばれタイム：グループの記録と絵の、足りないもの
+        if (team.play && room.phase === 'reveal') {
+          const { g } = parseSlot(info.slot);
+          const need = missingReveal(room, g, b.have && typeof b.have === 'object' ? b.have.reveal : null);
+          if (need.reveal) scheduleGroup(g, 'reveal', 400);
+          need.arts.forEach((id, i) => scheduleGroup(g, `art:${id}`, 700 + i * 120));
         }
       }
       sweep();
@@ -452,6 +487,23 @@ function scheduleSlot(slot, what, delay = 300) {
   }, delay));
 }
 
+// グループの宛先（ネタばれタイム）へ送る予定を立てる。what … 'reveal' | 'art:{番号}'
+function scheduleGroup(g, what, delay = 300) {
+  const key = `grp${g}:${what}`;
+  if (app.slotTimers.has(key)) return;
+  app.slotTimers.set(key, setTimeout(() => {
+    app.slotTimers.delete(key);
+    if (what === 'reveal') publishReveal(g);
+    else publishRevealArt(g, what.slice(4));
+  }, delay));
+}
+
+function clearGroupTimers() {
+  for (const [key, t] of app.slotTimers) {
+    if (key.startsWith('grp')) { clearTimeout(t); app.slotTimers.delete(key); }
+  }
+}
+
 function scheduleAllMine(delay = 200) {
   for (const [slot, team] of Object.entries(app.room.teams)) if (team.setup) scheduleSlot(slot, 'mine', delay);
 }
@@ -492,6 +544,22 @@ function publishInbox(slot, n) {
   const body = inboxPayload(app.room, slot, n, inboxArt);
   const p = parseSlot(slot);
   if (body && p) publishRetained(app.link.t.inbox(p.g, p.t, n), 'inbox', body);
+}
+
+function publishReveal(g) {
+  if (!app.room || !app.link) return;
+  const body = revealPayload(app.room, g);
+  if (body) publishRetained(app.link.t.reveal(g), 'reveal', body);
+}
+
+function publishRevealArt(g, id) {
+  const room = app.room;
+  if (!room || !app.link || room.phase !== 'reveal' || !artIdsOf(room, g).includes(id)) return;
+  const data = inboxArt(artRefOf(g, id));
+  if (!isValidDrawing(data)) return;
+  publishRetained(app.link.t.revealArt(g, id), 'revealart', {
+    kind: 'revealart', g, id, dealId: room.dealId, playId: room.play.id, data,
+  });
 }
 
 // ---- 操作 -----------------------------------------------------------------
